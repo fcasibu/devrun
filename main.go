@@ -1,14 +1,15 @@
 package main
 
 import (
-	// "fmt"
+	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
-	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 
 	"github.com/spf13/cobra"
 )
@@ -72,75 +73,64 @@ func run(cmd *cobra.Command, args []string) error {
 		})
 	}
 
-	os.Stdout.Write([]byte("\x1bc"))
-	b := make([]byte, 4*1024)
-	e := make([]byte, 4*1024)
+	os.Stdout.Write([]byte("\x1b[2J\x1b[H"))
 
-	// TODO(fcasibu): figure out all the potential errors that can happen
-	errChan := make(chan error)
 	var mu sync.Mutex
-	var muErr sync.Mutex
+	var wg sync.WaitGroup
 
-	for i, ps := range pipes {
-		s := []byte{'\n', '['}
-		s = strconv.AppendInt(s, int64(i), 10)
-		s = append(s, ']', ' ')
-		stdout := ps[0]
-		stderr := ps[1]
+	for i, p := range pipes {
+		prefix := fmt.Appendf(nil, "\n[%d] ", i+1)
+		stdout, stderr := p[0], p[1]
 
-		go func() {
+		wg.Go(func() {
+			b := make([]byte, 4*1024)
+
 			for {
-				mu.Lock()
 				n, err := stdout.Read(b)
-				if err != nil && !errors.Is(err, io.EOF) {
-					errChan <- err
-					return
-				}
 
-				if n == 0 {
+				if n > 0 {
+					mu.Lock()
+					os.Stdout.Write(bytes.ReplaceAll(b[:n], []byte{'\n'}, prefix))
 					mu.Unlock()
-					continue
 				}
 
-				if n > 1 && b[n-1] == '\n' {
-					os.Stdout.Write(s)
-				}
-
-				os.Stdout.Write(b)
-				clear(b)
-				mu.Unlock()
-			}
-		}()
-
-		go func() {
-			// TODO(fcasibu): Not sure if this thing works
-			// need to figure out why it exits randomly
-			for {
-				muErr.Lock()
-				n, err := stderr.Read(e)
-				if err != nil && !errors.Is(err, io.EOF) {
-					muErr.Unlock()
-					errChan <- err
+				if err != nil {
+					if !errors.Is(err, io.EOF) && !errors.Is(err, syscall.EIO) {
+						fmt.Println(err)
+					}
 					return
 				}
+			}
+		})
 
-				if n == 0 {
-					muErr.Unlock()
-					continue
+		wg.Go(func() {
+			b := make([]byte, 4*1024)
+
+			for {
+				n, err := stderr.Read(b)
+
+				if n > 0 {
+					mu.Lock()
+					os.Stdout.Write(b[:n])
+					mu.Unlock()
 				}
 
-				os.Stdout.Write(e)
-				clear(e)
-				muErr.Unlock()
+				if err != nil {
+					if !errors.Is(err, io.EOF) && !errors.Is(err, syscall.EIO) {
+						fmt.Println(err)
+					}
+					return
+				}
 			}
-		}()
+		})
 	}
 
-	for _, w := range waits {
-		if err := w(); err != nil {
+	wg.Wait()
+	for _, wait := range waits {
+		if err := wait(); err != nil {
 			return err
 		}
 	}
 
-	return <-errChan
+	return nil
 }
