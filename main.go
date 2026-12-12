@@ -14,6 +14,15 @@ import (
 	"github.com/spf13/cobra"
 )
 
+type task struct {
+	name  string
+	pipes []io.ReadCloser
+}
+
+var (
+	errInvalidTask = errors.New("invalid task")
+)
+
 var (
 	version = "dev"
 
@@ -27,7 +36,7 @@ var (
 )
 
 func init() {
-	rootCmd.Flags().StringArrayP("task", "t", nil, "command to run (e.g., npm run dev)")
+	rootCmd.Flags().StringArrayP("task", "t", nil, "task name and command to run (e.g., web=npm run dev)")
 }
 
 func main() {
@@ -35,17 +44,22 @@ func main() {
 }
 
 func run(cmd *cobra.Command, args []string) error {
-	tasks, err := cmd.Flags().GetStringArray("task")
+	taskFlag, err := cmd.Flags().GetStringArray("task")
 
 	if err != nil {
 		return err
 	}
 
-	var pipes [][]io.ReadCloser
+	var tasks []task
 	var waits []func() error
 
-	for _, t := range tasks {
-		command := strings.Split(t, " ")
+	for _, t := range taskFlag {
+		name, rest, found := strings.Cut(t, "=")
+		if !found {
+			return errInvalidTask
+		}
+
+		command := strings.Split(rest, " ")
 		executable, args := command[0], command[1:]
 
 		c := exec.Command(executable, args...)
@@ -67,10 +81,8 @@ func run(cmd *cobra.Command, args []string) error {
 			return err
 		}
 
-		pipes = append(pipes, []io.ReadCloser{stdout, stderr})
-		waits = append(waits, func() error {
-			return c.Wait()
-		})
+		tasks = append(tasks, task{name, []io.ReadCloser{stdout, stderr}})
+		waits = append(waits, func() error { return c.Wait() })
 	}
 
 	os.Stdout.Write([]byte("\x1b[2J\x1b[H"))
@@ -78,9 +90,9 @@ func run(cmd *cobra.Command, args []string) error {
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 
-	for i, p := range pipes {
-		prefix := fmt.Appendf(nil, "\n[%d] ", i+1)
-		stdout, stderr := p[0], p[1]
+	for _, t := range tasks {
+		prefix := fmt.Appendf(nil, "\n[%s] ", t.name)
+		stdout, stderr := t.pipes[0], t.pipes[1]
 
 		wg.Go(func() {
 			b := make([]byte, 4*1024)
