@@ -11,7 +11,7 @@ A simple CLI tool for running multiple named processes concurrently from a singl
 
 ```bash
 devrun \
-  -task 'web=npm run dev' \
-  -task 'api=go run ./cmd/api' \
-  -task 'css=npm run watch:css'
+  -t 'web=npm run dev' \
+  -t 'api=go run ./cmd/api' \
+  -t 'css=npm run watch:css'
 ```
