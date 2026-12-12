@@ -63,8 +63,7 @@ func run(cmd *cobra.Command, args []string) error {
 	var children, output sync.WaitGroup
 	var mu sync.Mutex
 	var launchErr error
-
-	os.Stdout.Write([]byte("\x1b[2J\x1b[H"))
+	var once sync.Once
 
 	for _, flag := range taskFlag {
 		if ctx.Err() != nil {
@@ -92,6 +91,7 @@ func run(cmd *cobra.Command, args []string) error {
 		})
 
 		write := func(b []byte) {
+			once.Do(func() { os.Stdout.Write([]byte("\x1b[2J\x1b[H")) })
 			mu.Lock()
 			defer mu.Unlock()
 			os.Stdout.Write(b)
