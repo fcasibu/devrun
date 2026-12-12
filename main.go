@@ -2,7 +2,6 @@ package main
 
 import (
 	"bytes"
-	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -44,6 +43,7 @@ var (
 
 func init() {
 	rootCmd.Flags().StringArrayP("task", "t", nil, "task name and command to run (e.g., web=npm run dev)")
+	_ = rootCmd.MarkFlagRequired("task")
 }
 
 func main() {
