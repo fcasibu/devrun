@@ -180,10 +180,6 @@ func drain(pipe io.Reader, write func([]byte)) {
 }
 
 func stopTasks(tasks []*task) error {
-	// TODO(fcasibu): maybe a ticker instead?
-	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(5*time.Second))
-	defer cancel()
-
 	var groups []int
 	for _, t := range tasks {
 		group := -t.cmd.Process.Pid
@@ -192,14 +188,32 @@ func stopTasks(tasks []*task) error {
 		}
 	}
 
-	<-ctx.Done()
+	timeout := time.NewTimer(time.Second * 5)
+	defer timeout.Stop()
+	ticker := time.NewTicker(time.Millisecond * 25)
+	defer ticker.Stop()
 
-	var killErr error
-	for _, group := range groups {
-		if err := syscall.Kill(group, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
-			killErr = errors.Join(killErr, fmt.Errorf("kill process group %d: %w", -group, err))
+	for len(groups) > 0 {
+		select {
+		case <-ticker.C:
+			active := groups[:0]
+			for _, group := range groups {
+				if err := syscall.Kill(group, syscall.SIGTERM); !errors.Is(err, syscall.ESRCH) {
+					active = append(active, group)
+				}
+			}
+			groups = active
+		case <-timeout.C:
+			var killErr error
+			for _, group := range groups {
+				if err := syscall.Kill(group, syscall.SIGKILL); !errors.Is(err, syscall.ESRCH) {
+					killErr = errors.Join(killErr, err)
+				}
+			}
+
+			return killErr
 		}
 	}
 
-	return killErr
+	return nil
 }
