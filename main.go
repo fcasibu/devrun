@@ -98,10 +98,27 @@ func run(cmd *cobra.Command, args []string) error {
 		}
 
 		output.Go(func() {
+			prefix := fmt.Appendf(nil, "[%s] ", name)
+			start := true
+
 			drain(t.stdout, func(b []byte) {
-				write(bytes.ReplaceAll(b, []byte{'\n'}, fmt.Appendf(nil, "\n[%s] ", name)))
+				for len(b) > 0 {
+					if start {
+						write(prefix)
+						start = false
+					}
+					if idx := bytes.IndexByte(b, '\n'); idx != -1 {
+						write(b[:idx+1])
+						start = true
+						b = b[idx+1:]
+					} else {
+						write(b)
+						break
+					}
+				}
 			})
 		})
+
 		output.Go(func() {
 			drain(t.stderr, write)
 		})
