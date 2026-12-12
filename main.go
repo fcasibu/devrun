@@ -2,21 +2,26 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/spf13/cobra"
 )
 
 type task struct {
-	name  string
-	pipes []io.ReadCloser
+	cmd    *exec.Cmd
+	stdout *os.File
+	stderr *os.File
+	err    error
 }
 
 var (
@@ -27,9 +32,11 @@ var (
 	version = "dev"
 
 	rootCmd = &cobra.Command{
-		Use:     "devrun",
-		Short:   "A small tool that runs your local dev stack",
-		Version: version,
+		Use:           "devrun",
+		Short:         "A small tool that runs your local dev stack",
+		Version:       version,
+		SilenceErrors: true,
+		SilenceUsage:  true,
 
 		RunE: run,
 	}
@@ -45,104 +52,154 @@ func main() {
 
 func run(cmd *cobra.Command, args []string) error {
 	taskFlag, err := cmd.Flags().GetStringArray("task")
-
 	if err != nil {
 		return err
 	}
 
-	var tasks []task
-	var waits []func() error
+	ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 
-	for _, t := range taskFlag {
-		name, rest, found := strings.Cut(t, "=")
-		if !found {
-			return errInvalidTask
-		}
-
-		command := strings.Split(rest, " ")
-		executable, args := command[0], command[1:]
-
-		c := exec.Command(executable, args...)
-		c.Env = append(os.Environ(),
-			"FORCE_COLOR=1",
-			"CLICOLOR_FORCE=1",
-			"TERM=xterm-256color",
-		)
-		stdout, err := c.StdoutPipe()
-		if err != nil {
-			return err
-		}
-		stderr, err := c.StderrPipe()
-		if err != nil {
-			return err
-		}
-
-		if err := c.Start(); err != nil {
-			return err
-		}
-
-		tasks = append(tasks, task{name, []io.ReadCloser{stdout, stderr}})
-		waits = append(waits, func() error { return c.Wait() })
-	}
+	var tasks []*task
+	var children, output sync.WaitGroup
+	var mu sync.Mutex
+	var launchErr error
 
 	os.Stdout.Write([]byte("\x1b[2J\x1b[H"))
 
-	var mu sync.Mutex
-	var wg sync.WaitGroup
+	for _, flag := range taskFlag {
+		if ctx.Err() != nil {
+			break
+		}
+		name, command, found := strings.Cut(flag, "=")
+		if !found {
+			launchErr = errInvalidTask
+			break
+		}
 
-	for _, t := range tasks {
-		prefix := fmt.Appendf(nil, "\n[%s] ", t.name)
-		stdout, stderr := t.pipes[0], t.pipes[1]
+		t, err := startTask(command)
+		if err != nil {
+			launchErr = fmt.Errorf("%s: %w", name, err)
+			break
+		}
+		defer t.stdout.Close()
+		defer t.stderr.Close()
+		tasks = append(tasks, t)
 
-		wg.Go(func() {
-			b := make([]byte, 4*1024)
-
-			for {
-				n, err := stdout.Read(b)
-
-				if n > 0 {
-					mu.Lock()
-					os.Stdout.Write(bytes.ReplaceAll(b[:n], []byte{'\n'}, prefix))
-					mu.Unlock()
-				}
-
-				if err != nil {
-					if !errors.Is(err, io.EOF) && !errors.Is(err, syscall.EIO) {
-						fmt.Println(err)
-					}
-					return
-				}
+		children.Go(func() {
+			if err := t.cmd.Wait(); err != nil {
+				t.err = fmt.Errorf("%s: %w", name, err)
 			}
 		})
 
-		wg.Go(func() {
-			b := make([]byte, 4*1024)
+		write := func(b []byte) {
+			mu.Lock()
+			defer mu.Unlock()
+			os.Stdout.Write(b)
+		}
 
-			for {
-				n, err := stderr.Read(b)
-
-				if n > 0 {
-					mu.Lock()
-					os.Stdout.Write(b[:n])
-					mu.Unlock()
-				}
-
-				if err != nil {
-					if !errors.Is(err, io.EOF) && !errors.Is(err, syscall.EIO) {
-						fmt.Println(err)
-					}
-					return
-				}
-			}
+		output.Go(func() {
+			drain(t.stdout, func(b []byte) {
+				write(bytes.ReplaceAll(b, []byte{'\n'}, fmt.Appendf(nil, "\n[%s] ", name)))
+			})
+		})
+		output.Go(func() {
+			drain(t.stderr, write)
 		})
 	}
 
-	wg.Wait()
-	for _, wait := range waits {
-		if err := wait(); err != nil {
-			return err
+	if launchErr == nil {
+		done := make(chan struct{})
+		go func() {
+			children.Wait()
+			output.Wait()
+			close(done)
+		}()
+
+		select {
+		case <-done:
+			if ctx.Err() == nil {
+				for _, t := range tasks {
+					if t.err != nil {
+						return t.err
+					}
+				}
+				return nil
+			}
+		case <-ctx.Done():
 		}
 	}
 
-	return nil
+	killErr := stopTasks(tasks)
+	children.Wait()
+	output.Wait()
+	return errors.Join(launchErr, killErr)
+}
+
+func startTask(command string) (*task, error) {
+	parts := strings.Split(command, " ")
+	cmd := exec.Command(parts[0], parts[1:]...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Env = append(os.Environ(),
+		"FORCE_COLOR=1",
+		"CLICOLOR_FORCE=1",
+		"TERM=xterm-256color",
+	)
+
+	stdout, stdoutWriter, err := os.Pipe()
+	if err != nil {
+		return nil, err
+	}
+	defer stdoutWriter.Close()
+	stderr, stderrWriter, err := os.Pipe()
+	if err != nil {
+		stdout.Close()
+		return nil, err
+	}
+	defer stderrWriter.Close()
+
+	cmd.Stdout, cmd.Stderr = stdoutWriter, stderrWriter
+	if err := cmd.Start(); err != nil {
+		stdout.Close()
+		stderr.Close()
+		return nil, err
+	}
+	return &task{cmd: cmd, stdout: stdout, stderr: stderr}, nil
+}
+
+func drain(pipe io.Reader, write func([]byte)) {
+	b := make([]byte, 4*1024)
+	for {
+		n, err := pipe.Read(b)
+		if n > 0 {
+			write(b[:n])
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
+func stopTasks(tasks []*task) error {
+	// TODO(fcasibu): maybe a ticker instead?
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(5*time.Second))
+	defer cancel()
+
+	var groups []int
+	for _, t := range tasks {
+		group := -t.cmd.Process.Pid
+		if err := syscall.Kill(group, syscall.SIGTERM); !errors.Is(err, syscall.ESRCH) {
+			groups = append(groups, group)
+		}
+	}
+
+	<-ctx.Done()
+
+	var killErr error
+	for _, group := range groups {
+		if err := syscall.Kill(group, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+			killErr = errors.Join(killErr, fmt.Errorf("kill process group %d: %w", -group, err))
+		}
+	}
+
+	return killErr
 }
